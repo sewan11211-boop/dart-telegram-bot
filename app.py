@@ -27,7 +27,7 @@ AI_MODEL = os.getenv("OPENAI_MODEL", "gpt-5-mini")
 CHECK_SECRET = os.getenv("CHECK_SECRET", "")
 DRY_RUN = os.getenv("DRY_RUN", "0") == "1"
 DAILY_LIMIT = max(0, int(os.getenv("DAILY_LIMIT", "12")))
-STATE_PATH = os.getenv("STATE_PATH", "/tmp/dart-radar-v2.sqlite3") + (".preview" if DRY_RUN else "")
+STATE_PATH = os.getenv("STATE_PATH", "/tmp/dart-radar-v21.sqlite3") + (".preview" if DRY_RUN else "")
 LOCK = threading.Lock()
 
 @dataclass(frozen=True)
@@ -133,6 +133,14 @@ def get_document(rcept_no):
                          timeout=(5, 18))
         r.raise_for_status()
         if len(r.content) > 12_000_000:
+            log.warning("document too large %s", rcept_no)
+            return None
+        if not zipfile.is_zipfile(io.BytesIO(r.content)):
+            # DART errors are typically XML with a 3-digit status, not a ZIP.
+            # Never log the raw response or a URL containing the API key.
+            match = re.search(rb"<status>\s*(\d{3})\s*</status>", r.content[:8192], re.I)
+            status = match.group(1).decode("ascii") if match else "unknown"
+            log.warning("DART document not ZIP %s status=%s", rcept_no, status)
             return None
         rows = parse_document(r.content)
         return rows or None
@@ -266,13 +274,53 @@ def db():
     conn = sqlite3.connect(STATE_PATH, timeout=10)
     conn.execute("CREATE TABLE IF NOT EXISTS handled (id TEXT PRIMARY KEY, day TEXT, status TEXT)")
     conn.execute("CREATE TABLE IF NOT EXISTS meta (name TEXT PRIMARY KEY, value TEXT)")
+    conn.execute("CREATE TABLE IF NOT EXISTS retry (id TEXT PRIMARY KEY, attempts INTEGER, next_at REAL)")
     conn.commit()
     return conn
 
 def record(conn, item, status):
     conn.execute("INSERT OR REPLACE INTO handled VALUES (?, ?, ?)",
                  (item["rcept_no"], item.get("rcept_dt", datetime.now(KST).strftime("%Y%m%d")), status))
+    conn.execute("DELETE FROM retry WHERE id=?", (item["rcept_no"],))
     conn.commit()
+
+def wait_for_document(conn, item):
+    id = item["rcept_no"]
+    existing = conn.execute("SELECT attempts FROM retry WHERE id=?", (id,)).fetchone()
+    attempt = 1 + (existing[0] if existing else 0)
+    if attempt >= 4:
+        record(conn, item, "document_unavailable_after_retries")
+        log.warning("document unavailable after 4 attempts %s; not sent", id)
+    else:
+        delay = 60 * 2 ** (attempt - 1)
+        conn.execute("INSERT OR REPLACE INTO retry VALUES (?, ?, ?)", (id, attempt, time.time()+delay))
+        conn.commit()
+        log.info("document will retry %s attempt=%s delay=%ss", id, attempt, delay)
+
+def preview_baseline(items):
+    """One bounded sample of today's filings; never send messages, even if misconfigured."""
+    candidates = [(i, rule_for(i)) for i in items]
+    candidates = [(i, r) for i, r in candidates if r]
+    log.info("PREVIEW baseline candidate count=%s / total=%s; sampling up to 4", len(candidates), len(items))
+    sampled = set()
+    count = 0
+    for item, rule in sorted(candidates, key=lambda v: (-v[1].priority, -int(v[0]["rcept_no"]))):
+        if rule.category in sampled:
+            continue
+        sampled.add(rule.category)
+        count += 1
+        rows = get_document(item["rcept_no"])
+        if rule.metric == "audit" and not adverse_audit(rows):
+            log.info("PREVIEW excluded audit %s", item["rcept_no"])
+        else:
+            val = get_metric(rows, rule.metric) if rule.metric and rule.metric != "audit" else None
+            if rule.priority == 2 and (val is None or (abs(val) if rule.metric == "profit_change" else val) < rule.threshold):
+                log.info("PREVIEW excluded %s %s metric=%s", item["rcept_no"], rule.category, val)
+            else:
+                ai = analyze(item, rule, rows)
+                log.info("PREVIEW selected (no Telegram send)\n%s", make_message(item, rule, rows, val, ai))
+        if count >= 4:
+            break
 
 def check_dart():
     items = [i for i in get_disclosures() if re.fullmatch(r"\d{14}", str(i.get("rcept_no", "")))]
@@ -285,11 +333,14 @@ def check_dart():
             c.execute("INSERT INTO meta VALUES ('initialized', '1')")
             c.commit()
             log.info("INITIALIZED: %s existing filings baseline, no sends", len(items))
+            if DRY_RUN:
+                preview_baseline(items)
             return
         known = {r[0] for r in c.execute("SELECT id FROM handled")}
         todo = []
+        deferred = {r[0] for r in c.execute("SELECT id FROM retry WHERE next_at>?", (time.time(),))}
         for item in items:
-            if item["rcept_no"] in known:
+            if item["rcept_no"] in known or item["rcept_no"] in deferred:
                 continue
             rule = rule_for(item)
             if rule is None:
@@ -304,6 +355,9 @@ def check_dart():
                 record(c, item, "daily_limit")
                 continue
             rows = get_document(item["rcept_no"])
+            if rows is None and (rule.priority == 2 or rule.metric == "audit"):
+                wait_for_document(c, item)
+                continue
             if rule.metric == "audit" and not adverse_audit(rows):
                 record(c, item, "audit_not_flagged")
                 continue
@@ -337,7 +391,7 @@ def run_check():
 
 @app.route("/")
 def home():
-    return "DART Telegram Bot 2.0 OK"
+    return "DART Telegram Bot 2.1 OK"
 
 @app.route("/check")
 def check():
